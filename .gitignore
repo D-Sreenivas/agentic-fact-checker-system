@@ -24,10 +24,11 @@ __pycache__/
 *.so
 
 # --- Model Artifacts, Caches & Vector Stores ---
-# Vector databases (FAISS indices, pickled stores)
-vectorstore/
+# Keep lightweight CheckThat! pickle artifacts tracked for GitHub & Render deployment
+!vectorstore/
+!vectorstore/index.pkl
+!vectorstore/checkthat_dataset.pkl
 *.faiss
-*.pkl
 *.index
 
 # Hugging Face / PyTorch / Transformers model cache

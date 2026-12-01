@@ -47,6 +47,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from src.agent import FactCheckingAgent
+from src.rag_tool import get_kb_stats, load_checkthat_dataset_pkl
 from src.config import (
     EMBEDDING_MODEL,
     LLM_MODEL,
@@ -149,8 +150,9 @@ async def lifespan(app: FastAPI):
     print("  📖 Interactive Swagger: http://127.0.0.1:8000/docs")
     print("  📄 ReDoc Documentation: http://127.0.0.1:8000/redoc")
     print("\n  REST API METHODS & ROUTES:")
-    print("    [GET]   /api/health       -> System status & active AI models")
-    print("    [GET]   /api/examples     -> Curated sample verification claims")
+    print("    [GET]   /api/health       -> System status, models & pickle KB stats")
+    print("    [GET]   /api/examples     -> Curated CheckThat! sample claims")
+    print("    [GET]   /api/dataset      -> Full CheckThat! dataset (from .pkl)")
     print("    [GET]   /api/verify       -> Verify claim via query param (?claim=...)")
     print("    [POST]  /api/verify       -> Verify claim via JSON payload")
     print("=" * 72 + "\n")
@@ -219,6 +221,7 @@ class FactCheckRequest(BaseModel):
 class EvidenceItem(BaseModel):
     title: str
     url: str
+    source_type: str = "Web Search"
     score: float
     content: str
 
@@ -230,6 +233,7 @@ class FactCheckResponse(BaseModel):
     explanation: str
     evidence_used: str
     citations: List[str]
+    tools_used: List[str] = []
     evidence: List[EvidenceItem]
     raw_result: str
     execution_time_seconds: float
@@ -241,6 +245,9 @@ class HealthResponse(BaseModel):
     reranker_model: str
     llm_model: str
     agent_loaded: bool
+    pickle_kb_loaded: bool = False
+    kb_documents_count: int = 0
+    dataset_claims_count: int = 0
 
 
 class ExampleClaim(BaseModel):
@@ -271,22 +278,53 @@ async def favicon():
 
 @app.get("/api/health", response_model=HealthResponse, tags=["System"])
 async def health_check():
-    """Returns the operational status and active model configurations."""
+    """Returns the operational status, active models, and CheckThat! pickle KB stats."""
     is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT") or os.getenv("LOW_MEMORY"))
     emb_model = "TF-IDF (Cloud Low-Memory Optimized)" if is_cloud else EMBEDDING_MODEL
     rerank_model = "Retriever Relevance (Cloud Zero-Overhead)" if is_cloud else RERANKER_MODEL
+    kb_stats = get_kb_stats()
     return HealthResponse(
         status="operational",
         embedding_model=emb_model,
         reranker_model=rerank_model,
         llm_model=LLM_MODEL,
         agent_loaded=agent_instance is not None,
+        pickle_kb_loaded=kb_stats.get("pickle_kb_loaded", False),
+        kb_documents_count=kb_stats.get("kb_documents_count", 0),
+        dataset_claims_count=kb_stats.get("dataset_claims_count", 0),
     )
+
+
+@app.get("/api/dataset", tags=["Dataset"])
+async def get_checkthat_dataset():
+    """Returns the CheckThat! benchmark dataset loaded from vectorstore/checkthat_dataset.pkl."""
+    dataset = load_checkthat_dataset_pkl()
+    return {
+        "source": "CheckThat! Fact-Checking Benchmark Dataset",
+        "pickle_file": "vectorstore/checkthat_dataset.pkl",
+        "total_claims": len(dataset),
+        "claims": dataset,
+    }
 
 
 @app.get("/api/examples", response_model=List[ExampleClaim], tags=["Examples"])
 async def get_examples():
-    """Returns curated example claims to test the pipeline."""
+    """Returns curated example claims from the CheckThat! pickle dataset."""
+    dataset = load_checkthat_dataset_pkl()
+    if dataset:
+        # Pick 5 diverse claims from the CheckThat! dataset
+        sample_ids = {"ct_01", "ct_04", "ct_02", "ct_05", "ct_15"}
+        selected = [row for row in dataset if row.get("id") in sample_ids] or dataset[:5]
+        return [
+            ExampleClaim(
+                id=row.get("id", f"ex_{i}"),
+                claim=row.get("claim", ""),
+                category=row.get("category", "General"),
+                expected_verdict=row.get("label", "UNCERTAIN"),
+            )
+            for i, row in enumerate(selected, 1)
+        ]
+
     return [
         ExampleClaim(
             id="ex_1",
@@ -365,6 +403,7 @@ async def verify_claim(payload: FactCheckRequest):
             EvidenceItem(
                 title=item.get("title", "Untitled Source"),
                 url=item.get("url", "#"),
+                source_type=item.get("source_type", "Web Search"),
                 score=item.get("score", 0.0),
                 content=item.get("content", ""),
             )
@@ -377,6 +416,7 @@ async def verify_claim(payload: FactCheckRequest):
         explanation=result.get("explanation", ""),
         evidence_used=result.get("evidence_used", ""),
         citations=result.get("citations", []),
+        tools_used=result.get("tools_used", []),
         evidence=evidence_items,
         raw_result=result.get("result", ""),
         execution_time_seconds=elapsed,

@@ -1,5 +1,6 @@
 import re
 from src.search_tool import search_web
+from src.rag_tool import retrieve_from_pickle_kb
 from src.document_loader import convert_search_results_to_documents
 from src.retriever import Retriever
 from src.reranker import Reranker
@@ -61,6 +62,13 @@ def parse_llm_response(text: str) -> dict:
 
 
 class FactCheckingAgent:
+    """
+    Multi-Stage Agentic Fact-Checking Pipeline:
+      - Tool 1: Local CheckThat! RAG Knowledge Base (`vectorstore/index.pkl`)
+      - Tool 2: Live Web Search (`DDGS` + Wikipedia API fallback)
+      - Stage 3: Hybrid Retriever & Reranker
+      - Stage 4: Google Gemini LLM Reasoning & Synthesis
+    """
 
     def __init__(self):
         self.retriever = Retriever()
@@ -69,16 +77,39 @@ class FactCheckingAgent:
     def run(self, claim: str, top_k_retrieval: int = None, top_k_rerank: int = None) -> dict:
         k_retrieve = top_k_retrieval or TOP_K_RETRIEVAL
         k_rerank = top_k_rerank or TOP_K_RERANK
+        tools_used = []
 
         print("\n[AGENT] Analyzing claim...")
 
         # --------------------------------
-        # STEP 1: WEB SEARCH
+        # TOOL 1: LOCAL PICKLE RAG KB (CheckThat!)
         # --------------------------------
-        print("[AGENT] Searching for evidence...")
-        search_results = search_web(claim, max_results=k_retrieve)
+        print("[AGENT] Tool 1 -> Querying CheckThat! Pickle RAG Knowledge Base...")
+        kb_documents = retrieve_from_pickle_kb(claim, top_k=5, min_score=0.08)
+        if kb_documents:
+            tools_used.append("CheckThat! RAG (.pkl)")
+            print(f"[AGENT] Found {len(kb_documents)} matching CheckThat! KB documents.")
 
-        if not search_results:
+        # --------------------------------
+        # TOOL 2: LIVE WEB SEARCH (DDGS + Wikipedia)
+        # --------------------------------
+        print("[AGENT] Tool 2 -> Searching live web for evidence...")
+        search_results = search_web(claim, max_results=k_retrieve)
+        web_documents = convert_search_results_to_documents(search_results) if search_results else []
+        if web_documents:
+            tools_used.append("Web Search (DDGS/Wikipedia)")
+            print(f"[AGENT] Found {len(web_documents)} live web search results.")
+
+        # Combine & deduplicate candidate documents from both tools
+        documents = []
+        seen_keys = set()
+        for doc in kb_documents + web_documents:
+            dedup_key = (doc.metadata.get("title", "").lower(), doc.page_content[:100].lower())
+            if dedup_key not in seen_keys:
+                seen_keys.add(dedup_key)
+                documents.append(doc)
+
+        if not documents:
             fallback_text = """VERDICT:
 UNCERTAIN
 
@@ -86,7 +117,7 @@ CONFIDENCE:
 0
 
 EXPLANATION:
-No reliable web evidence could be retrieved for this claim.
+No reliable evidence could be retrieved from the CheckThat! knowledge base or live web search for this claim.
 
 EVIDENCE_USED:
 None
@@ -101,21 +132,16 @@ None"""
                 "explanation": parsed["explanation"],
                 "evidence_used": parsed["evidence_used"],
                 "citations": parsed["citations"],
+                "tools_used": tools_used,
                 "result": fallback_text,
                 "evidence": [],
                 "structured_evidence": [],
             }
 
         # --------------------------------
-        # STEP 2: CONVERT TO DOCUMENTS
-        # --------------------------------
-        print(f"[AGENT] Found {len(search_results)} search results.")
-        documents = convert_search_results_to_documents(search_results)
-
-        # --------------------------------
         # STEP 3: RETRIEVAL
         # --------------------------------
-        print("[AGENT] Retrieving relevant evidence...")
+        print("[AGENT] Retrieving & scoring combined evidence...")
         retrieved = self.retriever.retrieve(claim, documents, top_k=k_retrieve)
 
         # --------------------------------
@@ -127,7 +153,8 @@ None"""
         # --------------------------------
         # STEP 5: LLM FACT CHECK
         # --------------------------------
-        print("[AGENT] Verifying claim with LLM...")
+        print("[AGENT] Verifying claim with Gemini LLM...")
+        tools_used.append("Gemini LLM")
         llm_response_text = fact_check_with_llm(claim, reranked)
 
         parsed = parse_llm_response(llm_response_text)
@@ -137,6 +164,7 @@ None"""
             structured_evidence.append({
                 "title": doc.metadata.get("title", ""),
                 "url": doc.metadata.get("url", ""),
+                "source_type": doc.metadata.get("source_type", "Web Search"),
                 "score": round(float(score), 4),
                 "content": doc.page_content,
             })
@@ -151,6 +179,7 @@ None"""
             "explanation": parsed["explanation"],
             "evidence_used": parsed["evidence_used"],
             "citations": parsed["citations"],
+            "tools_used": tools_used,
             "result": llm_response_text,
             "evidence": reranked,
             "structured_evidence": structured_evidence,
